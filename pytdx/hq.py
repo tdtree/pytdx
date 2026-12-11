@@ -49,10 +49,21 @@ if __name__ == '__main__':
 
 class TdxHq_API(BaseSocketClient):
 
-    def setup(self):
+    def setup(self, use_setup_cmd3=False):
+        """与行情服务器握手
+
+        2026-09 之后通达信行情服务器升级: 一旦收到 SetupCmd3 (0x0fdb), 服务器会
+        把连接切换成旧的券商方言, 之后便拒绝 0x052d (K线) / 0x053e (五档报价) /
+        0x0fc5 (逐笔成交) 等新协议请求。
+
+        因此默认只发送 SetupCmd1 + SetupCmd2, 跳过 SetupCmd3。
+        确需旧行为 (例如连接仍要求 Cmd3 的老服务器) 时, 显式传入
+        use_setup_cmd3=True 即可, 默认行为保持不变以免影响原有调用方。
+        """
         SetupCmd1(self.client).call_api()
         SetupCmd2(self.client).call_api()
-        SetupCmd3(self.client).call_api()
+        if use_setup_cmd3:
+            SetupCmd3(self.client).call_api()
 
     # API List
 

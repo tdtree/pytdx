@@ -3,6 +3,10 @@
 # by yutianst
 
 import datetime
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from pytdx.config.hosts import hq_hosts
 from pytdx.hq import TdxHq_API
 from pytdx.exhq import TdxExHq_API
 
@@ -127,27 +131,145 @@ def ping(ip, port=7709, type_='stock'):
 
 
 
+# 6 项健康探活, 必须全部返回非空数据才算节点可用
+# 'bars'   -> api.get_security_bars(category, market, code, start, count)
+# 'quotes' -> api.get_security_quotes(market, code)
+PROBE_CHECKS = (
+    ('bars', (9, 1, '600519', 0, 1)),    # 沪市日线
+    ('bars', (9, 0, '000001', 0, 1)),    # 深市日线
+    ('bars', (8, 1, '600519', 0, 10)),   # 沪市 1 分钟
+    ('bars', (8, 0, '000001', 0, 10)),   # 深市 1 分钟
+    ('quotes', (1, '600519')),           # 沪市五档
+    ('quotes', (0, '000001')),           # 深市五档
+)
+
+
+def _normalize_host(item):
+    """把 ('name', 'ip', port) 元组或 {'ip','port','name'} 字典统一成字典"""
+    if isinstance(item, dict):
+        return {
+            'ip': item.get('ip'),
+            'port': int(item.get('port')),
+            'name': item.get('name'),
+        }
+    name, ip, port = item
+    return {'ip': ip, 'port': int(port), 'name': name}
+
+
+def _default_probe_hosts():
+    """默认候选列表: 优先使用 pytdx.config.hosts.hq_hosts, 再与 stock_ip 去重合并"""
+    candidates = []
+    seen = set()
+    for item in list(hq_hosts) + list(stock_ip):
+        host = _normalize_host(item)
+        key = (host['ip'], host['port'])
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(host)
+    return candidates
+
+
+def _has_data(res):
+    if res is None:
+        return False
+    try:
+        return len(res) > 0
+    except TypeError:
+        return True
+
+
+def _probe_host(host, timeout=2.5):
+    """探测单个节点, 6 项全部通过才返回结果, 否则返回 None"""
+    started = time.time()
+    api = TdxHq_API()
+    try:
+        with api.connect(host['ip'], host['port'], time_out=timeout):
+            for kind, params in PROBE_CHECKS:
+                if kind == 'bars':
+                    res = api.get_security_bars(*params)
+                else:
+                    res = api.get_security_quotes(*params)
+                if not _has_data(res):
+                    return None
+    except Exception:
+        return None
+    finally:
+        try:
+            api.disconnect()
+        except Exception:
+            pass
+
+    return {
+        'ip': host['ip'],
+        'port': host['port'],
+        'name': host.get('name'),
+        'ms': int(round((time.time() - started) * 1000)),
+    }
+
+
+def probe_hq_hosts(hosts=None, timeout=2.5, max_workers=24, limit=None):
+    """并发探测行情主站健康度
+
+    并发检测「沪市日线 + 深市日线 + 沪市 1 分钟 + 深市 1 分钟 + 沪市五档 +
+    深市五档」, 只有 6 项均返回非空数据的节点才算通过 (任一为空或抛异常的
+    节点都会被淘汰)。
+
+    Keyword Arguments:
+        hosts {list} -- 候选节点, 元素为 ('name', 'ip', port) 或
+                        {'ip','port','name'}; 默认使用 hq_hosts + stock_ip
+        timeout {float} -- 单节点连接超时秒数 (default: {2.5})
+        max_workers {int} -- 并发线程数 (default: {24})
+        limit {int} -- 只探测前 limit 个候选节点 (default: {None})
+
+    Returns:
+        list -- 按总耗时升序的 [{'ip', 'port', 'name', 'ms'}, ...]
+    """
+    candidates = _default_probe_hosts() if hosts is None \
+        else [_normalize_host(h) for h in hosts]
+    if limit is not None:
+        candidates = candidates[:limit]
+    if not candidates:
+        return []
+
+    results = []
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_probe_host, host, timeout)
+                   for host in candidates]
+        for future in futures:
+            try:
+                res = future.result()
+            except Exception:
+                continue
+            if res is not None:
+                results.append(res)
+
+    results.sort(key=lambda x: x['ms'])
+    return results
+
+
 def select_best_ip(_type='stock'):
     """目前这里给的是单线程的选优, 如果需要多进程的选优/ 最优ip缓存 可以参考
     https://github.com/QUANTAXIS/QUANTAXIS/blob/master/QUANTAXIS/QAFetch/QATdx.py#L106
 
+    _type 为 'stock' 时使用并发 6 项探活 probe_hq_hosts() 取最快可用节点,
+    'future' 保持原有单线程 ping 逻辑。
 
     Keyword Arguments:
         _type {str} -- [description] (default: {'stock'})
-    
+
     Returns:
-        [type] -- [description]
+        dict -- {'ip': ..., 'port': ..., 'name': ...}
     """
-    best_ip = {
-        'stock': {
-            'ip': None, 'port': None
-        },
-        'future': {
-            'ip': None, 'port': None
-        }
-    }
-    ip_list = stock_ip if _type== 'stock' else future_ip
-    
+    if _type == 'stock':
+        results = probe_hq_hosts()
+        if not results:
+            return {'ip': None, 'port': None, 'name': None}
+        best = results[0]
+        return {'ip': best['ip'], 'port': best['port'], 'name': best.get('name')}
+
+    ip_list = future_ip
+
     data = [ping(x['ip'], x['port'], _type) for x in ip_list]
     results = []
     for i in range(len(data)):
